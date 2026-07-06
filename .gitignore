@@ -1,0 +1,5 @@
+mdbspark_env/
+__pycache__/
+*.py~
+*.pyc
+.DS_Store
