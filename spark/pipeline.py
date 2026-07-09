@@ -49,11 +49,19 @@ def decode_bson(path_content_pair):
         Decimal128 → decimal.Decimal  (maps to Spark DecimalType)
 
     In particular, 'datetime' already has a conversion pathway.
+
+    BSON datetimes are UTC instants. We decode them tz-aware (tzinfo=UTC) so
+    PySpark serializes via the UTC path (calendar.timegm) rather than treating
+    a naive datetime as worker-local wall-clock (time.mktime) — the latter
+    would silently shift instants by the worker's OS timezone offset.
     """
     import bson
     from bson import Decimal128, ObjectId
+    from bson.codec_options import CodecOptions
+    from datetime import timezone
 
     _, content = path_content_pair  # path unused; content is raw bytes
+    opts = CodecOptions(tz_aware=True, tzinfo=timezone.utc)
 
     def convert(value):
         if isinstance(value, ObjectId):   return str(value)
@@ -62,7 +70,7 @@ def decode_bson(path_content_pair):
         if isinstance(value, dict):       return {k: convert(v) for k, v in value.items()}
         return value
 
-    return [convert(doc) for doc in bson.decode_all(content)]
+    return [convert(doc) for doc in bson.decode_all(content, opts)]
 
 
 def parse_date(s):
@@ -85,7 +93,14 @@ def parse_args(argv):
 def main(argv=None):
     args = parse_args(argv or sys.argv[1:])
 
-    spark = SparkSession.builder.appName("mdbspark").getOrCreate()
+    # UTC session TZ so the --start/--end string literals in the date filter
+    # are parsed as UTC, matching the tz-aware (UTC) datetimes from decode_bson
+    # and MongoDB's ISODate semantics. Without this, boundary orders near
+    # midnight can land on different sides on a non-UTC cluster.
+    spark = (SparkSession.builder
+             .appName("mdbspark")
+             .config("spark.sql.session.timeZone", "UTC")
+             .getOrCreate())
     spark.sparkContext.setLogLevel("WARN")
 
     # ── Schema ────────────────────────────────────────────────────────────────
