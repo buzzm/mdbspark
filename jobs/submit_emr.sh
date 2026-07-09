@@ -6,15 +6,28 @@
 #   - Application and role already created (see jobs/setup_emr.sh)
 #   - Code and deps uploaded to S3 (aws s3 cp spark/pipeline.py ...)
 #
+# Account-specific values are read from the environment so they stay out of
+# source control. Provide them either by exporting them in your shell, or by
+# copying jobs/emr.env.example to jobs/emr.env (gitignored) and filling it in —
+# this script sources jobs/emr.env automatically if it exists.
+#
 # Usage:
+#   cp jobs/emr.env.example jobs/emr.env   # then edit jobs/emr.env
 #   bash jobs/submit_emr.sh
-#   bash jobs/submit_emr.sh --wait   # poll until job completes
+#   bash jobs/submit_emr.sh --wait         # poll until job completes
 
 set -euo pipefail
 
-APP_ID="00g70poltgs3fv0l"
-ROLE_ARN="arn:aws:iam::851754695813:role/mdbspark-emr-serverless-role"
-REGION="us-west-2"
+# Load local, account-specific config if present (see jobs/emr.env.example).
+ENV_FILE="$(dirname "$0")/emr.env"
+# shellcheck source=/dev/null
+[[ -f "$ENV_FILE" ]] && source "$ENV_FILE"
+
+APP_ID="${EMR_APP_ID:?set EMR_APP_ID (in jobs/emr.env or the environment) to your EMR Serverless application id}"
+AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID:?set AWS_ACCOUNT_ID (in jobs/emr.env or the environment) to your 12-digit account id}"
+ROLE_NAME="${EMR_ROLE_NAME:-mdbspark-emr-serverless-role}"
+ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/${ROLE_NAME}"
+REGION="${AWS_REGION:-us-west-2}"
 
 S3_BASE="s3://moschetti-data-lake/demoroot"
 PIPELINE_SCRIPT="${S3_BASE}/code/pipeline.py"

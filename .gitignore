@@ -3,3 +3,7 @@ __pycache__/
 *.py~
 *.pyc
 .DS_Store
+
+# Local, account-specific config (real values — never commit).
+# Copy jobs/emr.env.example to jobs/emr.env and fill it in.
+jobs/emr.env

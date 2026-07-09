@@ -58,8 +58,9 @@ RNG and produces duplicate `_id` values across months.
 - Spark version: 3.5.1, Hadoop: 3.3.4, Java: 17
 - MongoDB: `localhost:37017`, replicaSet=rs0, database `d3`, collection `ecomm`
 - S3 bucket: `moschetti-data-lake`, prefix `demoroot/ecomm/`
-- EMR Serverless app: `00g70poltgs3fv0l` (us-west-2), release `emr-7.1.0`
-- EMR execution role: `arn:aws:iam::851754695813:role/mdbspark-emr-serverless-role`
+- EMR Serverless app: `<EMR_APP_ID>` (us-west-2), release `emr-7.1.0`
+- EMR execution role: `arn:aws:iam::<AWS_ACCOUNT_ID>:role/mdbspark-emr-serverless-role`
+  (real values live in env vars — `EMR_APP_ID`, `AWS_ACCOUNT_ID` — read by `jobs/submit_emr.sh`)
 
 ## BSON Type Handling
 
