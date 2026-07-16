@@ -72,6 +72,27 @@ PRODUCTS = {
     ],
 }
 
+MAX_QUANTITY = 3        # per line item
+MAX_LINE_ITEMS = 4      # per order
+
+
+def _int_digits(d: Decimal) -> int:
+    """Digits left of the decimal point, floored at 1 (0.05 still needs a '0')."""
+    t = d.as_tuple()
+    return max(len(t.digits) + t.exponent, 1)
+
+
+# Decimal128 precision/scale for the two money fields, derived from PRODUCTS so
+# they cannot drift when the catalogue changes. Every price is quantized to
+# cents, so scale is 2 everywhere; unit_price is bounded by the priciest product
+# (discounts only ever reduce it) and total_amount by a full basket of them.
+_PRICE_SCALE = 2
+_MAX_UNIT_PRICE = max(Decimal(p["unit_price"]) for ps in PRODUCTS.values() for p in ps)
+_MAX_TOTAL = _MAX_UNIT_PRICE * MAX_QUANTITY * MAX_LINE_ITEMS
+
+UNIT_PRICE_PRECISION = _int_digits(_MAX_UNIT_PRICE) + _PRICE_SCALE
+TOTAL_AMOUNT_PRECISION = _int_digits(_MAX_TOTAL) + _PRICE_SCALE
+
 # JSON Schema (draft 2020-12) describing what this generator produces.
 # _id is added by mongoimport as ObjectId and is included here for completeness.
 SCHEMA = {
@@ -102,7 +123,9 @@ SCHEMA = {
                     "product_id": {"type": "string"},
                     "category":   {"type": "string"},
                     "quantity":   {"type": "integer"},
-                    "unit_price": {"type": "string", "format": "decimal128"},
+                    "unit_price": {"type": "string", "format": "decimal128",
+                                   "x-precision": UNIT_PRICE_PRECISION,
+                                   "x-scale": _PRICE_SCALE},
                     "details": {
                         "type": "object",
                         "properties": {
@@ -128,7 +151,9 @@ SCHEMA = {
                 },
             },
         },
-        "total_amount": {"type": "string", "format": "decimal128"},
+        "total_amount": {"type": "string", "format": "decimal128",
+                         "x-precision": TOTAL_AMOUNT_PRECISION,
+                         "x-scale": _PRICE_SCALE},
     },
 }
 
@@ -173,7 +198,7 @@ def random_datetime_in_month(year: int, month: int, rng: random.Random) -> datet
 def gen_line_item(rng: random.Random) -> tuple[dict, Decimal]:
     category = rng.choice(CATEGORIES)
     product = rng.choice(PRODUCTS[category])
-    quantity = rng.randint(1, 3)
+    quantity = rng.randint(1, MAX_QUANTITY)
 
     base_price = Decimal(product["unit_price"])
     if rng.random() < 0.20:
@@ -200,7 +225,7 @@ def gen_order(year: int, month: int, rng: random.Random) -> dict:
     city, state = rng.choice(CITIES)
     line_items = []
     total = Decimal("0")
-    for _ in range(rng.randint(1, 4)):
+    for _ in range(rng.randint(1, MAX_LINE_ITEMS)):
         item, line_total = gen_line_item(rng)
         line_items.append(item)
         total += line_total

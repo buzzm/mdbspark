@@ -4,7 +4,7 @@ Convert a JSON Schema (draft 2020-12) object schema to a PySpark StructType.
 Supported type mappings:
     string                    -> StringType
     string / format:date-time -> TimestampType
-    string / format:decimal128-> DecimalType(38, 10)
+    string / format:decimal128-> DecimalType(x-precision, x-scale)
     string / format:objectid  -> StringType
     integer                   -> LongType
     number                    -> DoubleType
@@ -17,19 +17,30 @@ Supported type mappings:
 
 Fields present in the schema's "required" array are marked nullable=False;
 all others are nullable=True.
+
+Decimal128 precision/scale come from the "x-precision"/"x-scale" annotations
+emitted by gen_orders.py and bson2schema.py. Schemas written before those
+annotations existed, or by other tools, fall back to DECIMAL_FALLBACK and log
+at INFO -- (38, 10) holds most real data but silently rounds anything with more
+than 10 fractional digits, so the annotations are always preferable.
 """
 
 from __future__ import annotations
 
+import logging
 import warnings
 from pyspark.sql.types import (
     ArrayType, BinaryType, BooleanType, DataType, DecimalType, DoubleType,
     LongType, StringType, StructField, StructType, TimestampType,
 )
 
+_log = logging.getLogger(__name__)
+
+MAX_DECIMAL_PRECISION = 38          # Spark's DecimalType ceiling
+DECIMAL_FALLBACK = (38, 10)         # used only when the schema is unannotated
+
 _FORMAT_MAP: dict[str, DataType] = {
     "date-time":  TimestampType(),
-    "decimal128": DecimalType(38, 10),
     "objectid":   StringType(),
     "binary":     BinaryType(),
 }
@@ -38,8 +49,25 @@ _FORMAT_MAP: dict[str, DataType] = {
 _NUMERIC_PRECEDENCE = ["integer", "number"]
 
 
-def _scalar(typ: str, fmt: str | None) -> DataType:
+def _decimal(node: dict) -> DecimalType:
+    precision, scale = node.get("x-precision"), node.get("x-scale")
+    if precision is None or scale is None:
+        precision, scale = DECIMAL_FALLBACK
+        _log.info("decimal128 without x-precision/x-scale; assuming DecimalType%s. "
+                  "Regenerate the schema to carry the observed scale.", DECIMAL_FALLBACK)
+    elif not (1 <= precision <= MAX_DECIMAL_PRECISION and 0 <= scale <= precision):
+        raise ValueError(
+            f"decimal128 x-precision={precision}, x-scale={scale} is not a valid "
+            f"DecimalType: need 1 <= precision <= {MAX_DECIMAL_PRECISION} and "
+            f"0 <= scale <= precision."
+        )
+    return DecimalType(precision, scale)
+
+
+def _scalar(typ: str, fmt: str | None, node: dict) -> DataType:
     if typ == "string":
+        if fmt == "decimal128":
+            return _decimal(node)
         return _FORMAT_MAP.get(fmt, StringType())
     if typ == "integer": return LongType()
     if typ == "number":  return DoubleType()
@@ -57,7 +85,7 @@ def _convert(node: dict) -> DataType:
     if typ == "array":
         items = node.get("items", {})
         return ArrayType(_convert(items) if items else StringType(), containsNull=True)
-    return _scalar(typ, node.get("format"))
+    return _scalar(typ, node.get("format"), node)
 
 
 def _convert_object(node: dict) -> StructType:
@@ -81,7 +109,7 @@ def _resolve_any_of(schemas: list[dict]) -> DataType:
     if all(t in _NUMERIC_PRECEDENCE for t in types):
         widest = max(types, key=lambda t: _NUMERIC_PRECEDENCE.index(t))
         warnings.warn(f"anyOf {types} widened to {widest!r}", stacklevel=3)
-        return _scalar(widest, None)
+        return _scalar(widest, None, {})
 
     # Tier 3: incompatible union  →  fail loudly
     raise ValueError(

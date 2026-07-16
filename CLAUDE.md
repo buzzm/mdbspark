@@ -41,6 +41,17 @@ a wide sparse struct.
 `jsch_to_spark.py` converts this to a Spark StructType; `required` array drives
 `nullable=False`.
 
+**Decimal128 scale is per-value, so it is observed, never assumed** — Decimal128
+stores an exponent per value, so a field has only a *maximum* scale, knowable
+only by looking at every value. `decimal128` fields carry `x-precision`/`x-scale`;
+`jsch_to_spark.py` and `jsch_to_arrow.py` read them, falling back to (38,10) with
+an INFO log when absent. `gen_orders.py` derives them from `PRODUCTS`;
+`bson2schema.py` accumulates them during the traversal it already does for
+polymorphism, fails when max_int+max_scale exceeds 38 (the digits can come from
+different documents), and withholds them under any sampling mode, where a maximum
+is only a lower bound. `utils/gen_decimal_test.py` emits the edge cases —
+gen_orders data is uniformly scale 2 and cannot exercise this.
+
 **No Java connector** — BSON is read via `spark.sparkContext.binaryFiles()` +
 Python `bson.decode_all()`. Works identically local and on EMR. No `--packages`
 needed beyond `hadoop-aws` for S3 access.
@@ -67,7 +78,7 @@ RNG and produces duplicate `_id` values across months.
 | BSON type  | `decode_bson` conversion  | `jsch_to_spark` mapping         |
 |------------|---------------------------|---------------------------------|
 | ObjectId   | → `str`                   | `format:objectid` → StringType  |
-| Decimal128 | → `decimal.Decimal`       | `format:decimal128` → DecimalType(38,10) |
+| Decimal128 | → `decimal.Decimal`       | `format:decimal128` → DecimalType(`x-precision`,`x-scale`) |
 | datetime   | pass-through              | `format:date-time` → TimestampType |
 | Binary     | pass-through (bytes)      | `format:binary` → BinaryType    |
 | bool/int/float/str | pass-through      | standard JSON Schema types      |

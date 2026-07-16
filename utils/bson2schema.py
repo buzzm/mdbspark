@@ -13,16 +13,29 @@ object so jsch_to_spark can consume it without hitting a union), bson2schema
 preserves the discriminated shapes it actually sees. Reconciling that output
 with jsch_to_spark's union constraints is a separate, downstream concern.
 
-BSON scalar mapping (format tokens match jsch_to_spark._FORMAT_MAP):
+BSON scalar mapping (format tokens match those jsch_to_spark consumes):
     ObjectId    -> {"type": "string", "format": "objectid"}
     datetime    -> {"type": "string", "format": "date-time"}
-    Decimal128  -> {"type": "string", "format": "decimal128"}
+    Decimal128  -> {"type": "string", "format": "decimal128",
+                    "x-precision": P, "x-scale": S}
     Binary/bytes-> {"type": "string", "format": "binary"}
     bool        -> {"type": "boolean"}
     int / Int64 -> {"type": "integer"}
     float       -> {"type": "number"}
     str         -> {"type": "string"}
     null        -> {"type": "null"}          (folded into the field's union)
+
+Decimal128 precision/scale:
+    Decimal128 stores its exponent per value, so a field has no single scale --
+    only a maximum, discoverable by looking at every value. The traversal already
+    visits them, so each decimal128 field reports x-precision/x-scale wide enough
+    for every value seen, which jsch_to_spark / jsch_to_arrow read instead of
+    guessing a constant. Failure modes, all reported rather than silent:
+      - max_int + max_scale > 38 exceeds what DecimalType can hold -> ValueError.
+      - NaN / Infinity are legal Decimal128 but have no DecimalType -> $comment.
+      - Under any sampling mode the maxima are lower bounds, not maxima, so the
+        annotations are withheld and a $comment says why. Only a full scan can
+        state a field's scale.
 
 Polymorphism:
     - A field seen with >1 scalar type          -> union of the scalar schemas.
@@ -108,6 +121,33 @@ def classify(v) -> tuple[str, str | None]:
     raise TypeError(f"unhandled BSON scalar type {type(v).__name__}: {v!r}")
 
 
+_DECIMAL_KEY = ("string", "decimal128")
+
+MAX_DECIMAL_PRECISION = 38   # ceiling for both Spark DecimalType and pa.decimal128
+
+
+def _observe_decimal(node, v: Decimal128) -> None:
+    """
+    Fold one Decimal128 into the node's running precision/scale maxima.
+
+    Decimal128 carries its exponent per value, not per field: one document may
+    hold 1900.11 (scale 2) and the next 1900.11987 (scale 5). Both are legal, so
+    a field's scale is only knowable by looking at every value -- which is what
+    this traversal already does for polymorphism. as_tuple() surfaces the raw
+    coefficient and exponent losslessly, trailing zeros included.
+    """
+    t = v.to_decimal().as_tuple()
+    if not isinstance(t.exponent, int):
+        # NaN and Infinity report exponent as 'n'/'N'/'F'. Legal Decimal128,
+        # but no DecimalType holds them; count and report rather than crash.
+        node.dec_nonfinite += 1
+        return
+    node.dec_finite += 1
+    # A positive exponent (1E+3) means no fractional part at all, hence the floor.
+    node.dec_max_scale = max(node.dec_max_scale, -t.exponent, 0)
+    node.dec_max_int = max(node.dec_max_int, len(t.digits) + t.exponent, 1)
+
+
 class Branch:
     """One clustered object shape within a Node (a discriminated-union arm)."""
     __slots__ = ("keys", "n", "fields", "presence")
@@ -122,7 +162,8 @@ class Branch:
 class Node:
     """Accumulates every value observed at one location across all documents."""
     __slots__ = ("n", "nulls", "scalars", "str_values", "str_overflow",
-                 "arr_items", "arr_n", "branches", "obj_n")
+                 "arr_items", "arr_n", "branches", "obj_n",
+                 "dec_max_int", "dec_max_scale", "dec_finite", "dec_nonfinite")
 
     def __init__(self):
         self.n = 0             # total values observed here
@@ -134,14 +175,20 @@ class Node:
         self.arr_n = 0         # count of array values
         self.branches = []     # list[Branch] for object values
         self.obj_n = 0         # count of object values
+        self.dec_max_int = 0      # widest integer part seen on a decimal128
+        self.dec_max_scale = 0    # deepest fractional tail seen on a decimal128
+        self.dec_finite = 0       # count of finite decimal128 values
+        self.dec_nonfinite = 0    # count of NaN / Infinity decimal128 values
 
 
 class Inferer:
-    def __init__(self, union="anyOf", use_required=False, use_enum=0, title=None):
+    def __init__(self, union="anyOf", use_required=False, use_enum=0, title=None,
+                 sampled=False):
         self.union = union
         self.use_required = use_required
         self.use_enum = use_enum        # 0 disables; otherwise max distinct kept
         self.title = title
+        self.sampled = sampled          # suppresses x-precision/x-scale (see _decimal_schema)
         self.root = Node()
         self.docs = 0
 
@@ -177,6 +224,8 @@ class Inferer:
             return
         key = classify(v)
         node.scalars[key] = node.scalars.get(key, 0) + 1
+        if key == _DECIMAL_KEY:
+            _observe_decimal(node, v)
         if self.use_enum and key == ("string", None) and not node.str_overflow:
             node.str_values.add(v)
             if len(node.str_values) > self.use_enum:
@@ -194,7 +243,7 @@ class Inferer:
 
     # ── emission ──────────────────────────────────────────────────────────────
     def emit(self) -> dict:
-        body = self._emit_node(self.root)
+        body = self._emit_node(self.root, "$")
         out = {
             "$schema": DRAFT_2020_12,
             "$comment": f"generated by bson2schema v{__version__} {_utc_stamp()}",
@@ -204,7 +253,7 @@ class Inferer:
         out.update(body)
         return out
 
-    def _emit_node(self, node) -> dict:
+    def _emit_node(self, node, path) -> dict:
         branches = []
 
         for key in sorted(node.scalars):
@@ -212,18 +261,20 @@ class Inferer:
             s = {"type": jtype}
             if fmt:
                 s["format"] = fmt
+            if key == _DECIMAL_KEY:
+                s.update(self._decimal_schema(node, path))
             branches.append(s)
 
         if node.arr_n:
             arr = {"type": "array"}
             if node.arr_items is not None and node.arr_items.n > 0:
-                arr["items"] = self._emit_node(node.arr_items)
+                arr["items"] = self._emit_node(node.arr_items, path + "[]")
             else:
                 arr["$comment"] = "array empty in all assessed documents; item type unknown"
             branches.append(arr)
 
         for b in node.branches:
-            branches.append(self._emit_object(b))
+            branches.append(self._emit_object(b, path))
 
         if node.nulls:
             branches.append({"type": "null"})
@@ -234,12 +285,56 @@ class Inferer:
             return branches[0]
         return {self.union: branches}
 
-    def _emit_object(self, b) -> dict:
+    def _decimal_schema(self, node, path) -> dict:
+        """
+        Annotate a decimal128 branch with the precision/scale its values need.
+
+        max_int and max_scale can come from different documents -- one row holds
+        the widest integer part, another the deepest fraction -- so their sum can
+        exceed 38 even when no single value does. That is the genuine overflow,
+        and it fails here rather than silently truncating the deep-fraction rows
+        downstream, consistent with the tool's fail-loudly stance elsewhere.
+        """
+        out = {}
+        notes = []
+
+        if node.dec_nonfinite:
+            notes.append(f"{node.dec_nonfinite} non-finite value(s) (NaN/Infinity) "
+                         f"observed; no DecimalType represents these")
+        if not node.dec_finite:
+            notes.append("no finite decimal128 values observed; precision/scale unknown")
+            return {"$comment": "; ".join(notes)}
+
+        if self.sampled:
+            # A sampled max is a lower bound, not the field's real maximum:
+            # emitting it would look derived while silently truncating whatever
+            # the sample missed. Report and let the reader use its own default.
+            notes.append(f"x-precision/x-scale omitted: sampled run saw at most "
+                         f"{node.dec_max_int}+{node.dec_max_scale} digits, but "
+                         f"unassessed documents may need more. Re-run a full scan "
+                         f"to emit them")
+            return {"$comment": "; ".join(notes)}
+
+        precision = node.dec_max_int + node.dec_max_scale
+        if precision > MAX_DECIMAL_PRECISION:
+            raise ValueError(
+                f"decimal128 at {path} needs {node.dec_max_int}+{node.dec_max_scale} "
+                f"= {precision} digits, exceeding the {MAX_DECIMAL_PRECISION}-digit "
+                f"ceiling of Spark DecimalType / pa.decimal128. No lossless mapping "
+                f"exists; reduce the scale at the source or split the field."
+            )
+        out["x-precision"] = precision
+        out["x-scale"] = node.dec_max_scale
+        if notes:
+            out["$comment"] = "; ".join(notes)
+        return out
+
+    def _emit_object(self, b, path) -> dict:
         props = {}
         required = []
         for name, child in b.fields.items():
             present_always = b.presence.get(name, 0) == b.n
-            schema = self._emit_node(child)
+            schema = self._emit_node(child, f"{path}.{name}")
             if (self.use_enum and present_always and self._plain_string(child)
                     and child.str_values and len(child.str_values) <= self.use_enum):
                 schema = {"type": "string", "enum": sorted(child.str_values)}
@@ -334,8 +429,9 @@ def main(argv=None):
         raise SystemExit(f"input not found: {args.infile}")
 
     title = args.title or os.path.splitext(os.path.basename(args.infile))[0]
+    sampled = any(v is not None for v in (args.first, args.sample, args.sample_pct))
     inf = Inferer(union=args.union, use_required=args.use_required,
-                  use_enum=args.use_enum, title=title)
+                  use_enum=args.use_enum, title=title, sampled=sampled)
 
     for doc in iter_docs(args.infile, args.first, args.sample, args.sample_pct, args.seed):
         inf.add(doc)
