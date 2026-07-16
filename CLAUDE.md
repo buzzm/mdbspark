@@ -27,6 +27,8 @@ queries/agg3_revenue_by_state.js       MongoDB equivalent of Spark pipeline 3
 jobs/run_queries_mongo.sh runs the MongoDB side (agg1/2/3) via mongosh
 jobs/dump_month.sh        wrapper: edit MONTH= inside, then bash jobs/dump_month.sh
 jobs/upload_to_s3.sh      wrapper: uploads /tmp/sparktest1/ → S3
+jobs/upload_code_to_s3.sh pushes pipeline.py + jsch_to_spark.py → S3 code/
+                          (EMR runs code from S3; edits are inert until pushed)
 jobs/run_pipeline_local.sh  spark-submit against local BSON in /tmp/sparktest1/
 jobs/run_pipeline_s3.sh     spark-submit against s3a:// BSON (adds hadoop-aws package)
 jobs/submit_emr.sh          EMR Serverless job submission + optional --wait polling

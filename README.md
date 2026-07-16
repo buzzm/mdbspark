@@ -120,7 +120,19 @@ Same pipeline, same numbers — URI scheme is the only difference. This script
 adds `--packages org.apache.hadoop:hadoop-aws:3.3.4` so local Spark can reach
 S3 via the `s3a://` filesystem.
 
-### 8. Run on EMR Serverless
+### 8. Upload the pipeline code to S3
+
+```bash
+bash jobs/upload_code_to_s3.sh
+```
+
+EMR Serverless runs `pipeline.py` and `jsch_to_spark.py` *from S3*, not from your
+working tree — `submit_emr.sh` points at `demoroot/code/`. Edits to either file
+have no effect on an EMR run until this step pushes them. Re-run it whenever you
+touch them; skipping it fails silently, with the previous code producing
+plausible-looking output. Pass `--dry-run` to preview.
+
+### 9. Run on EMR Serverless
 
 ```bash
 bash jobs/submit_emr.sh

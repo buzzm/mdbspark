@@ -4,7 +4,9 @@
 # Prerequisites:
 #   - aws CLI configured with credentials that have emr-serverless:StartJobRun
 #   - Application and role already created (see jobs/setup_emr.sh)
-#   - Code and deps uploaded to S3 (aws s3 cp spark/pipeline.py ...)
+#   - Code uploaded to S3 (bash jobs/upload_code_to_s3.sh) -- this runs
+#     pipeline.py and jsch_to_spark.py from S3, not from your working tree
+#   - deps/bson_deps.zip uploaded (built once; only if the pymongo version moves)
 #
 # Account-specific values are read from the environment so they stay out of
 # source control. Provide them either by exporting them in your shell, or by
