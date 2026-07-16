@@ -158,6 +158,34 @@ def main(argv=None):
         .limit(100) \
         .show(truncate=False)
 
+    # ── Pipeline 3: revenue by shipping state ─────────────────────────────────
+    # MongoDB                                  Spark
+    # $group _id: "$shipping_address.state" →  .groupBy("shipping_address.state")
+    #   revenue: {$sum: "$total_amount"}    →  F.sum("total_amount")
+    #   order_count: {$sum: 1}              →  F.count("*")
+    # $sort: { revenue: -1 }                →  .orderBy(F.desc("revenue"))
+    #
+    # This one is the arithmetic claim. total_amount is Decimal128 at cent scale,
+    # which the sidecar reports as x-scale 2; Spark's sum over DecimalType(p,2)
+    # yields DecimalType(p+10, 2) -- scale preserved, ten digits of headroom
+    # added -- and MongoDB's $sum over Decimal128 keeps exponent -2 per IEEE
+    # 754-2008. Both are exact cents, and both print the same digits.
+    #
+    # No explode here, unlike Pipeline 1: total_amount is order-level, so summing
+    # it after exploding line_items would multiply each order's total by its
+    # line-item count.
+
+    print(f"\n── Pipeline 3: revenue and order count by shipping state"
+          f"  [{args.start}, {args.end}) ──")
+    df_window \
+        .groupBy(F.col("shipping_address.state")) \
+        .agg(
+            F.sum("total_amount").alias("revenue"),
+            F.count("*").alias("order_count"),
+        ) \
+        .orderBy(F.col("revenue").desc()) \
+        .show(truncate=False)
+
 
 if __name__ == "__main__":
     main()

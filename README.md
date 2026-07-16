@@ -141,21 +141,26 @@ aws s3 cp "s3://moschetti-data-lake/demoroot/logs/applications/<APP_ID>/jobs/<JO
 Timezones are where "the numbers matched on my laptop" quietly stops being true
 in production. BSON and MongoDB don't cause the problem, but they don't rescue
 you from it either — and a demo whose entire thesis is *fidelity* has to get it
-right. Two rules make the datetime path deterministic across laptop and cluster:
+right. Three rules make the datetime path deterministic across laptop and cluster:
 
 1. **Decode BSON datetimes as timezone-aware UTC.** In `spark/pipeline.py`,
    `decode_bson` uses `CodecOptions(tz_aware=True, tzinfo=timezone.utc)`.
 2. **Pin the Spark session to UTC.** The session builder sets
    `spark.sql.session.timeZone = "UTC"`, so date-string literals in filters are
    interpreted as UTC.
+3. **Compare against date *strings*, never Python `datetime` objects.**
+   `pipeline.py` keeps `--start`/`--end` as strings (`parse_date` validates the
+   format and hands back the string unchanged) so the comparison goes through
+   the session-TZ cast in rule 2. A naive `datetime` literal takes a different
+   path entirely and ignores rule 2 — see below.
 
-Both are required. They fix two *different* halves of the same round trip.
+All three are required. They fix three *different* parts of the same round trip.
 
 ### Why — the trap in detail
 
 A BSON datetime is an absolute instant, stored as UTC milliseconds since epoch.
 MongoDB's `ISODate(...)` comparisons are UTC. So far, so unambiguous. The
-ambiguity is introduced entirely on the Spark side, in two independent places:
+ambiguity is introduced entirely on the Spark side, in three independent places:
 
 - **On ingest.** By default, `bson.decode_all` returns *naive* Python
   `datetime` objects (no `tzinfo`) that happen to hold the UTC wall-clock. When
@@ -170,9 +175,21 @@ ambiguity is introduced entirely on the Spark side, in two independent places:
   `spark.sql.session.timeZone`. If that config isn't pinned, it defaults to the
   JVM's timezone, which again varies by machine.
 
-These two knobs are keyed off **different clocks** — executor OS TZ for ingest,
-session TZ for the literal — so you cannot reason about them as one offset that
-conveniently cancels.
+- **On the literal you didn't think was a conversion.** Write the filter as
+  `F.col("order_date") >= datetime(2024, 1, 1)` — a naive Python `datetime`
+  instead of a string — and PySpark converts that object to epoch microseconds
+  **at the driver**, via `time.mktime`, *before Spark ever sees a timestamp*. It
+  arrives in the query plan as an already-resolved instant, so there is no cast
+  left to perform and `spark.sql.session.timeZone` is never consulted: that
+  config governs string→timestamp casts, not Python-object→literal conversion.
+  The filter silently means "midnight in whatever zone the driver's OS is set
+  to." This is the nastiest of the three, because rule 2 is *in place and
+  working* and still doesn't save you — the pin you installed for exactly this
+  purpose simply isn't on the code path.
+
+These three knobs are keyed off **three different clocks** — executor OS TZ for
+ingest, session TZ for a string literal, driver OS TZ for a `datetime` literal —
+so you cannot reason about them as one offset that conveniently cancels.
 
 ### What breaks if you ignore this
 
@@ -192,6 +209,26 @@ conveniently cancels.
 - **Non-reproducibility across the cluster.** Because ingest keys off each
   *executor's* OS TZ, a job can even produce different results depending on which
   workers happened to decode which files.
+
+- **What it looks like when it bites.** This is not hypothetical; it happened
+  while writing `agg3`, on a machine at `UTC-05:00`, with rules 1 and 2 both
+  correctly in place. A throwaway comparison script filtered with
+  `datetime(2024, 1, 1)` instead of `"2024-01-01"`, so the window began at
+  `05:00:00Z` rather than midnight. Two orders live in that five-hour shadow:
+
+  ```
+                     MongoDB              Spark (datetime literal)
+    MA   178064.98 / 201 orders     177794.15 / 200 orders
+    TX   750991.11 / 820 orders     750756.15 / 819 orders
+  ```
+
+  Eight of the ten states matched exactly. Nothing errored, nothing warned, and
+  the two wrong rows were *plausible* — off by one order and a couple hundred
+  dollars out of three-quarters of a million. The first instinct was that the
+  BSON extraction had dropped documents; it had not, and all 3000 were present
+  on disk. Note what a `datetime` literal costs you here beyond the wrong
+  answer: it costs you the assumption that the archive is sound. Run the same
+  filter as a string and all ten states match character-for-character.
 
 - **"Fixing" only half of it makes it worse.** Setting
   `spark.sql.session.timeZone=UTC` *alone* (the obvious one-line fix) corrects

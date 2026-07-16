@@ -21,7 +21,10 @@ spark/pipeline.py         main Spark job; reads BSON via binaryFiles(), runs two
 
 queries/agg1_category_summary.js       MongoDB equivalent of Spark pipeline 1
 queries/agg2_highspend_no_electronics.js  MongoDB equivalent of Spark pipeline 2
+queries/agg3_revenue_by_state.js       MongoDB equivalent of Spark pipeline 3
+                                       (the exact-decimal-$sum comparison)
 
+jobs/run_queries_mongo.sh runs the MongoDB side (agg1/2/3) via mongosh
 jobs/dump_month.sh        wrapper: edit MONTH= inside, then bash jobs/dump_month.sh
 jobs/upload_to_s3.sh      wrapper: uploads /tmp/sparktest1/ → S3
 jobs/run_pipeline_local.sh  spark-submit against local BSON in /tmp/sparktest1/
