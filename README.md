@@ -52,8 +52,16 @@ collection `ecomm`. All scripts are run from the project root.
 
 ### 1. Generate sample data
 
-All months **must be generated in a single invocation** — splitting across
-multiple runs resets the RNG and produces duplicate `_id` values.
+`gen_orders.py` does **not** emit an `_id` field — MongoDB assigns a fresh
+`ObjectId` at import time, so you can run the generator (and re-import) as many
+times as you like without `_id` collisions. The one caveat is `--seed`: each
+invocation restarts the RNG from that seed, so re-running with the *same* seed
+reproduces byte-identical order content in every *materially relevant* field —
+product type, quantity, price, and the day (and time) within the month. The
+`year-month` is not RNG-driven: it comes straight from `--month`, so it stays
+fixed regardless of seed.
+
+Generate all months in a single invocation, or vary the seed, to avoid that.
 
 ```bash
 python utils/gen_orders.py \
