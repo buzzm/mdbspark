@@ -50,12 +50,13 @@ a wide sparse struct.
 stores an exponent per value, so a field has only a *maximum* scale, knowable
 only by looking at every value. `decimal128` fields carry `x-precision`/`x-scale`;
 `jsch_to_spark.py` and `jsch_to_arrow.py` read them, falling back to (38,10) with
-an INFO log when absent. `gen_orders.py` derives them from `PRODUCTS`;
-`bson2schema.py` accumulates them during the traversal it already does for
-polymorphism, fails when max_int+max_scale exceeds 38 (the digits can come from
-different documents), and withholds them under any sampling mode, where a maximum
-is only a lower bound. `utils/gen_decimal_test.py` emits the edge cases —
-gen_orders data is uniformly scale 2 and cannot exercise this.
+an INFO log when absent. `gen_orders.py` derives them from `PRODUCTS`. The
+standalone tool that *observes* them from arbitrary BSON — accumulating during
+its polymorphism traversal, failing when max_int+max_scale exceeds 38 (the digits
+can come from different documents), and withholding them under any sampling mode
+where a maximum is only a lower bound — now lives in the peer `bsonutils` repo
+(`../bsonutils`: `bson2schema.py` plus its `gen_decimal_test.py` edge-case
+harness). gen_orders data is uniformly scale 2 and cannot exercise that path.
 
 **No Java connector** — BSON is read via `spark.sparkContext.binaryFiles()` +
 Python `bson.decode_all()`. Works identically local and on EMR. No `--packages`
@@ -64,8 +65,14 @@ needed beyond `hadoop-aws` for S3 access.
 **Location-agnostic pipeline** — `pipeline.py` takes `--data` and `--schema`
 as URIs. Same code, same results whether paths are `/tmp/...` or `s3a://...`.
 
-**All months in one gen_orders invocation** — splitting across runs resets the
-RNG and produces duplicate `_id` values across months.
+**gen_orders emits no `_id`** — MongoDB assigns a fresh `ObjectId` at import, so
+the generator can be run (and re-imported) repeatedly without `_id` collisions.
+The `_id` entry in `SCHEMA` is documentation-only and never written to output.
+The only reason to prefer a single invocation is `--seed`: re-running with the
+same seed restarts the RNG and reproduces byte-identical order content — product
+type, quantity, price, and the day/time within the month (distinct `_id`s, but
+duplicated data). The `year-month` is fixed by `--month`, not the RNG. No seed,
+or a different seed, avoids the duplication.
 
 ## Runtime Environment
 
